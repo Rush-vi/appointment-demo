@@ -1,17 +1,45 @@
 import os
 from typing import List, Optional
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import create_engine, Column, Integer, String
+from sqlalchemy.orm import declarative_base, sessionmaker, Session
 
 load_dotenv()
 
+# 1. DATABASE CONNECTION SETUP
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./bookings.db")
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+
+engine = create_engine(DATABASE_URL, connect_args=connect_args)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+# 2. DATABASE TABLE MODEL
+class BookingDB(Base):
+    __tablename__ = "bookings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    customer_name = Column(String, nullable=False)
+    customer_email = Column(String, nullable=False)
+    service_name = Column(String, nullable=False)
+    booking_time = Column(String, nullable=False)
+    notes = Column(String, nullable=True)
+    status = Column(String, default="CONFIRMED")
+
+Base.metadata.create_all(bind=engine)
+
 app = FastAPI(title=os.getenv("APP_NAME", "Booking API"))
 
-# Temporary in-memory list (we will upgrade this to a real SQL database on Day 4)
-bookings_db = []
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
-# 1. INPUT SCHEMA: Strict validation rules for incoming customer data
+# 3. PYDANTIC SCHEMAS
 class BookingCreate(BaseModel):
     customer_name: str = Field(..., min_length=2, example="Amit Verma")
     customer_email: str = Field(..., example="amit@example.com")
@@ -19,7 +47,11 @@ class BookingCreate(BaseModel):
     booking_time: str = Field(..., example="2026-12-05T15:00:00")
     notes: Optional[str] = Field(default=None, example="Need help with APIs")
 
-# 2. OUTPUT SCHEMA: Exact structure returned to the client
+class BookingUpdate(BaseModel):
+    booking_time: Optional[str] = Field(default=None, example="2026-12-06T17:00:00")
+    notes: Optional[str] = Field(default=None, example="Rescheduled to evening")
+    status: Optional[str] = Field(default=None, example="RESCHEDULED")
+
 class BookingResponse(BaseModel):
     id: int
     customer_name: str
@@ -29,6 +61,9 @@ class BookingResponse(BaseModel):
     notes: Optional[str] = None
     status: str
 
+    class Config:
+        from_attributes = True
+
 @app.get("/")
 def health_check():
     return {
@@ -37,22 +72,52 @@ def health_check():
         "environment": os.getenv("APP_ENV")
     }
 
-# CREATE A BOOKING (HTTP POST -> returns 201 Created)
+# CREATE (POST)
 @app.post("/bookings", response_model=BookingResponse, status_code=201)
-def create_booking(booking: BookingCreate):
-    new_record = {
-        "id": len(bookings_db) + 1,
-        "customer_name": booking.customer_name,
-        "customer_email": booking.customer_email,
-        "service_name": booking.service_name,
-        "booking_time": booking.booking_time,
-        "notes": booking.notes,
-        "status": "CONFIRMED"
-    }
-    bookings_db.append(new_record)
+def create_booking(booking: BookingCreate, db: Session = Depends(get_db)):
+    new_record = BookingDB(
+        customer_name=booking.customer_name,
+        customer_email=booking.customer_email,
+        service_name=booking.service_name,
+        booking_time=booking.booking_time,
+        notes=booking.notes,
+        status="CONFIRMED"
+    )
+    db.add(new_record)
+    db.commit()
+    db.refresh(new_record)
     return new_record
 
-# READ ALL BOOKINGS (HTTP GET -> returns 200 OK)
+# READ ALL (GET)
 @app.get("/bookings", response_model=List[BookingResponse])
-def get_all_bookings():
-    return bookings_db
+def get_all_bookings(db: Session = Depends(get_db)):
+    return db.query(BookingDB).all()
+
+# UPDATE / RESCHEDULE ONE BOOKING (PATCH)
+@app.patch("/bookings/{booking_id}", response_model=BookingResponse)
+def update_booking(booking_id: int, updates: BookingUpdate, db: Session = Depends(get_db)):
+    record = db.query(BookingDB).filter(BookingDB.id == booking_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Booking ID not found")
+
+    if updates.booking_time is not None:
+        record.booking_time = updates.booking_time
+    if updates.notes is not None:
+        record.notes = updates.notes
+    if updates.status is not None:
+        record.status = updates.status
+
+    db.commit()
+    db.refresh(record)
+    return record
+
+# DELETE / CANCEL ONE BOOKING (DELETE)
+@app.delete("/bookings/{booking_id}")
+def delete_booking(booking_id: int, db: Session = Depends(get_db)):
+    record = db.query(BookingDB).filter(BookingDB.id == booking_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Booking ID not found")
+
+    db.delete(record)
+    db.commit()
+    return {"message": f"Booking {booking_id} has been deleted"}
