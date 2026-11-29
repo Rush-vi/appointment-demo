@@ -1,7 +1,9 @@
 import os
+import time
 from typing import List, Optional
 from dotenv import load_dotenv
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, Column, Integer, String
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
@@ -32,6 +34,30 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title=os.getenv("APP_NAME", "Booking API"))
 
+# 3. NETWORKING & CORS MIDDLEWARE
+allowed_origins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:8000",
+    "*"  # Allows any frontend during interview demos; restrict to exact domains in strict production
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],   # Allows GET, POST, PATCH, DELETE, OPTIONS
+    allow_headers=["*"],   # Allows Authorization, Content-Type, etc.
+)
+
+# Custom HTTP Header Middleware: Measures exact server processing time per request
+@app.middleware("http")
+async def add_process_time_header(request: Request, call_next):
+    start_time = time.time()
+    response = await call_next(request)
+    process_time = round((time.time() - start_time) * 1000, 2)
+    response.headers["X-Process-Time-Ms"] = str(process_time)
+    return response
+
 def get_db():
     db = SessionLocal()
     try:
@@ -39,7 +65,7 @@ def get_db():
     finally:
         db.close()
 
-# 3. PYDANTIC SCHEMAS
+# 4. PYDANTIC SCHEMAS
 class BookingCreate(BaseModel):
     customer_name: str = Field(..., min_length=2, example="Amit Verma")
     customer_email: str = Field(..., example="amit@example.com")
@@ -72,7 +98,6 @@ def health_check():
         "environment": os.getenv("APP_ENV")
     }
 
-# CREATE (POST)
 @app.post("/bookings", response_model=BookingResponse, status_code=201)
 def create_booking(booking: BookingCreate, db: Session = Depends(get_db)):
     new_record = BookingDB(
@@ -88,12 +113,10 @@ def create_booking(booking: BookingCreate, db: Session = Depends(get_db)):
     db.refresh(new_record)
     return new_record
 
-# READ ALL (GET)
 @app.get("/bookings", response_model=List[BookingResponse])
 def get_all_bookings(db: Session = Depends(get_db)):
     return db.query(BookingDB).all()
 
-# UPDATE / RESCHEDULE ONE BOOKING (PATCH)
 @app.patch("/bookings/{booking_id}", response_model=BookingResponse)
 def update_booking(booking_id: int, updates: BookingUpdate, db: Session = Depends(get_db)):
     record = db.query(BookingDB).filter(BookingDB.id == booking_id).first()
@@ -111,7 +134,6 @@ def update_booking(booking_id: int, updates: BookingUpdate, db: Session = Depend
     db.refresh(record)
     return record
 
-# DELETE / CANCEL ONE BOOKING (DELETE)
 @app.delete("/bookings/{booking_id}")
 def delete_booking(booking_id: int, db: Session = Depends(get_db)):
     record = db.query(BookingDB).filter(BookingDB.id == booking_id).first()
